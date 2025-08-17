@@ -1,207 +1,169 @@
-# Byte-compiled / optimized / DLL files
-__pycache__/
-*.py[codz]
-*$py.class
+import pandas as pd
+import pickle
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.svm import SVC
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import accuracy_score
+from flask import Flask, request, render_template, jsonify, session, redirect, url_for
+import logging
+import sqlite3
+import bcrypt
+from functools import wraps
 
-# C extensions
-*.so
+# Initialize Flask app
+app = Flask(__name__)
+app.secret_key = "your-secret-key"  # Replace with a secure key
 
-# Distribution / packaging
-.Python
-build/
-develop-eggs/
-dist/
-downloads/
-eggs/
-.eggs/
-lib/
-lib64/
-parts/
-sdist/
-var/
-wheels/
-share/python-wheels/
-*.egg-info/
-.installed.cfg
-*.egg
-MANIFEST
+# Configure logging
+logging.basicConfig(level=logging.INFO)
 
-# PyInstaller
-#  Usually these files are written by a python script from a template
-#  before PyInstaller builds the exe, so as to inject date/other infos into it.
-*.manifest
-*.spec
+# Database setup
+def init_db():
+    with sqlite3.connect("users.db") as conn:
+        c = conn.cursor()
+        c.execute('''CREATE TABLE IF NOT EXISTS users 
+                     (username TEXT UNIQUE, password TEXT)''')
+        conn.commit()
 
-# Installer logs
-pip-log.txt
-pip-delete-this-directory.txt
+# Mock entity extraction (updated in entity_extraction.py)
+from entity_extraction import extract_entities
 
-# Unit test / coverage reports
-htmlcov/
-.tox/
-.nox/
-.coverage
-.coverage.*
-.cache
-nosetests.xml
-coverage.xml
-*.cover
-*.py.cover
-.hypothesis/
-.pytest_cache/
-cover/
+# Train the disease predictor model (unchanged)
+def train_disease_predictor(csv_file):
+    try:
+        data = pd.read_csv(csv_file)
+    except FileNotFoundError:
+        logging.error(f"Error: File '{csv_file}' not found.")
+        return
+    if data.isnull().values.any():
+        logging.error("Error: CSV file contains missing values.")
+        return
+    if 'Symptoms' not in data.columns or 'Name' not in data.columns:
+        raise ValueError("CSV file must contain 'Symptoms' and 'Name' columns.")
+    symptoms = data['Symptoms']
+    diseases = data['Name']
+    vectorizer = TfidfVectorizer()
+    X = vectorizer.fit_transform(symptoms)
+    y = diseases
+    X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42)
+    classifier = SVC(kernel="linear", probability=True)
+    classifier.fit(X_train, y_train)
+    y_pred = classifier.predict(X_test)
+    accuracy = accuracy_score(y_test, y_pred)
+    logging.info(f"Model accuracy: {accuracy * 100:.2f}%")
+    with open("models/disease_predictor.pkl", "wb") as f:
+        pickle.dump((vectorizer, classifier), f)
+    logging.info("Model saved.")
 
-# Translations
-*.mo
-*.pot
+# Load disease precautions
+def load_disease_precautions(csv_file):
+    try:
+        data = pd.read_csv(csv_file)
+        return dict(zip(data['Name'], data['Treatments']))
+    except FileNotFoundError:
+        logging.error("Error loading CSV file.")
+        return {}
 
-# Django stuff:
-*.log
-local_settings.py
-db.sqlite3
-db.sqlite3-journal
+# Load model
+csv_file = "disease_symptoms.csv"
+disease_precaution_map = load_disease_precautions(csv_file)
+try:
+    with open("models/disease_predictor.pkl", "rb") as f:
+        vectorizer, classifier = pickle.load(f)
+except FileNotFoundError:
+    logging.error("Model file not found.")
+    vectorizer = None
+    classifier = None
 
-# Flask stuff:
-instance/
-.webassets-cache
+# Login required decorator
+def login_required(f):
+    @wraps(f)
+    def decorated_function(*args, **kwargs):
+        if 'username' not in session:
+            return redirect(url_for('login'))
+        return f(*args, **kwargs)
+    return decorated_function
 
-# Scrapy stuff:
-.scrapy
+@app.route("/signup", methods=["GET", "POST"])
+def signup():
+    if request.method == "POST":
+        username = request.form.get("username")
+        password = request.form.get("password")
+        if not username or not password:
+            return render_template("signup.html", error="Username and password are required.")
+        hashed = bcrypt.hashpw(password.encode('utf-8'), bcrypt.gensalt())
+        try:
+            with sqlite3.connect("users.db") as conn:
+                c = conn.cursor()
+                c.execute("INSERT INTO users (username, password) VALUES (?, ?)", (username, hashed))
+                conn.commit()
+            return redirect(url_for('login'))
+        except sqlite3.IntegrityError:
+            return render_template("signup.html", error="Username already exists.")
+    return render_template("signup.html")
 
-# Sphinx documentation
-docs/_build/
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    if request.method == "POST":
+        username = request.form.get("username")
+        password = request.form.get("password")
+        with sqlite3.connect("users.db") as conn:
+            c = conn.cursor()
+            c.execute("SELECT password FROM users WHERE username = ?", (username,))
+            result = c.fetchone()
+            if result and bcrypt.checkpw(password.encode('utf-8'), result[0]):
+                session['username'] = username
+                return redirect(url_for('home'))
+            return render_template("login.html", error="Invalid credentials.")
+    return render_template("login.html")
 
-# PyBuilder
-.pybuilder/
-target/
+@app.route("/logout")
+def logout():
+    session.pop('username', None)
+    return redirect(url_for('login'))
 
-# Jupyter Notebook
-.ipynb_checkpoints
+@app.route("/")
+@login_required
+def home():
+    return render_template("index.html", greeting="Hello, welcome to the Medical Chatbot! How can I assist you today?")
 
-# IPython
-profile_default/
-ipython_config.py
+@app.route("/chat", methods=["POST"])
+@login_required
+def chat():
+    if not vectorizer or not classifier:
+        return jsonify({"error": "Model not loaded."})
+    
+    user_input = request.json.get("message", "").strip().lower()
+    logging.info(f"User input: {user_input}")
+    
+    # Extract entities
+    entities = extract_entities(user_input)
+    if "error" in entities:
+        return jsonify({"error": entities["error"]})
+    
+    symptoms = entities.get("SYMPTOM", [])
+    response = {}
+    
+    if symptoms:
+        symptom_str = ", ".join(symptoms)
+        try:
+            vectorized_input = vectorizer.transform([symptom_str])
+            predicted_disease = classifier.predict(vectorized_input)[0]
+            logging.info(f"Predicted disease: {predicted_disease}")
+            precaution = disease_precaution_map.get(predicted_disease, "Consult a doctor.")
+            response = {
+                "symptoms": symptoms,
+                "predicted_disease": predicted_disease,
+                "precaution": precaution,
+            }
+        except Exception as e:
+            logging.error(f"Prediction failed: {e}")
+            return jsonify({"error": "Prediction failed."})
+    else:
+        response["error"] = "No medical symptoms identified. Please provide symptoms or diseases."
+    
+    return jsonify(response)
 
-# pyenv
-#   For a library or package, you might want to ignore these files since the code is
-#   intended to run in multiple environments; otherwise, check them in:
-# .python-version
-
-# pipenv
-#   According to pypa/pipenv#598, it is recommended to include Pipfile.lock in version control.
-#   However, in case of collaboration, if having platform-specific dependencies or dependencies
-#   having no cross-platform support, pipenv may install dependencies that don't work, or not
-#   install all needed dependencies.
-#Pipfile.lock
-
-# UV
-#   Similar to Pipfile.lock, it is generally recommended to include uv.lock in version control.
-#   This is especially recommended for binary packages to ensure reproducibility, and is more
-#   commonly ignored for libraries.
-#uv.lock
-
-# poetry
-#   Similar to Pipfile.lock, it is generally recommended to include poetry.lock in version control.
-#   This is especially recommended for binary packages to ensure reproducibility, and is more
-#   commonly ignored for libraries.
-#   https://python-poetry.org/docs/basic-usage/#commit-your-poetrylock-file-to-version-control
-#poetry.lock
-#poetry.toml
-
-# pdm
-#   Similar to Pipfile.lock, it is generally recommended to include pdm.lock in version control.
-#   pdm recommends including project-wide configuration in pdm.toml, but excluding .pdm-python.
-#   https://pdm-project.org/en/latest/usage/project/#working-with-version-control
-#pdm.lock
-#pdm.toml
-.pdm-python
-.pdm-build/
-
-# pixi
-#   Similar to Pipfile.lock, it is generally recommended to include pixi.lock in version control.
-#pixi.lock
-#   Pixi creates a virtual environment in the .pixi directory, just like venv module creates one
-#   in the .venv directory. It is recommended not to include this directory in version control.
-.pixi
-
-# PEP 582; used by e.g. github.com/David-OConnor/pyflow and github.com/pdm-project/pdm
-__pypackages__/
-
-# Celery stuff
-celerybeat-schedule
-celerybeat.pid
-
-# SageMath parsed files
-*.sage.py
-
-# Environments
-.env
-.envrc
-.venv
-env/
-venv/
-ENV/
-env.bak/
-venv.bak/
-
-# Spyder project settings
-.spyderproject
-.spyproject
-
-# Rope project settings
-.ropeproject
-
-# mkdocs documentation
-/site
-
-# mypy
-.mypy_cache/
-.dmypy.json
-dmypy.json
-
-# Pyre type checker
-.pyre/
-
-# pytype static type analyzer
-.pytype/
-
-# Cython debug symbols
-cython_debug/
-
-# PyCharm
-#  JetBrains specific template is maintained in a separate JetBrains.gitignore that can
-#  be found at https://github.com/github/gitignore/blob/main/Global/JetBrains.gitignore
-#  and can be added to the global gitignore or merged into this file.  For a more nuclear
-#  option (not recommended) you can uncomment the following to ignore the entire idea folder.
-#.idea/
-
-# Abstra
-# Abstra is an AI-powered process automation framework.
-# Ignore directories containing user credentials, local state, and settings.
-# Learn more at https://abstra.io/docs
-.abstra/
-
-# Visual Studio Code
-#  Visual Studio Code specific template is maintained in a separate VisualStudioCode.gitignore 
-#  that can be found at https://github.com/github/gitignore/blob/main/Global/VisualStudioCode.gitignore
-#  and can be added to the global gitignore or merged into this file. However, if you prefer, 
-#  you could uncomment the following to ignore the entire vscode folder
-# .vscode/
-
-# Ruff stuff:
-.ruff_cache/
-
-# PyPI configuration file
-.pypirc
-
-# Cursor
-#  Cursor is an AI-powered code editor. `.cursorignore` specifies files/directories to
-#  exclude from AI features like autocomplete and code analysis. Recommended for sensitive data
-#  refer to https://docs.cursor.com/context/ignore-files
-.cursorignore
-.cursorindexingignore
-
-# Marimo
-marimo/_static/
-marimo/_lsp/
-__marimo__/
+if __name__ == "__main__":
+    init_db()  # Initialize database
+    app.run(debug=True)
